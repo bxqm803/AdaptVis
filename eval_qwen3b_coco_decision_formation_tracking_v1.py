@@ -44,7 +44,7 @@ TASKS = {
 }
 FILES = ('formation_config.json','formation_meta.json','features.npy',
          'completed.jsonl','formation_audit.json','folds.json',
-         'formation_curve.csv','formation_pairs.csv','formation_report.json',
+         'formation_curve.csv','formation_pairs.csv','formation_transition.csv','formation_report.json',
          'probe_scores.npy','data_audit.json')
 
 
@@ -347,7 +347,7 @@ def labels_and_plans(a,rows,out):
             for u,v in itertools.combinations(ix,2):
                 if y[u]!=y[v]: left.append(u); right.append(v)
         plans[name]=dict(y=y,strata=strata,entries=entries,
-                         u=np.array(left,dtype=int),v=np.array(right,dtype=int))
+                         u=np.array(left,dtype=int),v=np.array(right,dtype=int),sids=sids)
     return plans
 
 
@@ -400,10 +400,28 @@ def pair_metrics(scores,plan,mask):
     d=delta[valid]
     hit=(d>1e-7).astype(float)+.5*(np.abs(d)<=1e-7)
     # Equal question weighting in addition to ordinary pair weighting.
-    # u is ordered by the metadata (question then condition).
+    ids=plan['sids'][u[valid]]
+    _,inv=np.unique(ids,return_inverse=True)
+    question_hit=np.bincount(inv,weights=hit)/np.bincount(inv)
     return dict(n_requested_pairs=total,n_pairs=n,coverage=n/max(total,1),
+                n_questions=len(question_hit),question_pair_accuracy=float(question_hit.mean()),
                 pair_accuracy=float(hit.mean()),tie_rate=float((np.abs(d)<=1e-7).mean()),
                 mean_assignment_gap=float(d.mean()))
+
+
+def transition_metrics(scores,actual,expected,mask):
+    # Compare scores of the actually chosen wrong candidate and the
+    # ground-truth candidate in the SAME held-out reader.
+    i=np.arange(len(actual))
+    requested=mask&(actual!=expected)
+    valid=requested&np.isfinite(scores[i,actual])&np.isfinite(scores[i,expected])
+    d=(scores[i,actual]-scores[i,expected])[valid]
+    n=int(valid.sum()); total=int(requested.sum())
+    return dict(n_requested=total,n=n,coverage=n/max(total,1),
+                actual_minus_expected=float(d.mean()) if n else None,
+                actual_wins=float(np.mean((d>1e-7)+.5*(np.abs(d)<=1e-7))) if n else None,
+                expected_wins=float(np.mean((d<-1e-7)+.5*(np.abs(d)<=1e-7))) if n else None,
+                tie_rate=float(np.mean(np.abs(d)<=1e-7)) if n else None)
 
 
 def probe(a,out):
@@ -428,7 +446,9 @@ def probe(a,out):
     # aggregate accuracy. Last axis is REL or LETTERS in the declared order.
     scores_cache=np.lib.format.open_memmap(out/'probe_scores.npy',mode='w+',dtype=np.float16,
                   shape=(len(MODES),len(layers),len(CARRIERS),len(TASKS),len(rows),4))
-    curves=[]; pair_curves=[]
+    curves=[]; pair_curves=[]; transitions=[]
+    expected_S=plans['S']['y']
+    expected_O=np.array([LETTERS.index(r['expected_symbol']) for r in rows])
     jobs=list(itertools.product(range(len(MODES)),range(len(layers)),range(len(CARRIERS))))
     for mi,li,ci in tqdm(jobs,desc='Cross-fitted formation readers'):
         # Per-example normalization, no test-population normalization/fitting.
@@ -437,6 +457,10 @@ def probe(a,out):
             z,prior=predict(f,plan)
             scores_cache[mi,li,ci,ti]=z.astype(np.float16)
             base=dict(mode=MODES[mi],layer=layers[li],carrier=CARRIERS[ci],task=task)
+            if task in ('D','D_given_S','D_given_S_O','O','O_given_S','O_given_S_D'):
+                expected=expected_S if TASKS[task][0]=='D' else expected_O
+                for name in ('ALL','G1','G2','G3','G4'):
+                    transitions.append(dict(**base,subset=name,**transition_metrics(z,plan['y'],expected,masks[name]&~correct)))
             for name,mask in masks.items():
                 curves.append(dict(**base,subset=name,**score_metrics(z,prior,plan,mask)))
                 # Separate correct/wrong masks cannot test switching pairs.
@@ -447,6 +471,7 @@ def probe(a,out):
     scores_cache.flush()
     write_csv(out/'formation_curve.csv',curves)
     write_csv(out/'formation_pairs.csv',pair_curves)
+    write_csv(out/'formation_transition.csv',transitions)
     selected=set([-1,0,4,8,12,16,20,23,26,27,28,29,32,layers[-1]])
     display=[r for r in curves if r['carrier']=='prompt_last' and r['subset']=='ALL'
              and r['mode'] in ('real','real_minus_gray') and r['layer'] in selected]
@@ -456,6 +481,7 @@ def probe(a,out):
                 score_axes=['mode','layer','carrier','task','metadata_index','class'],
                 audit=json.loads((out/'formation_audit.json').read_text()),
                 prompt_last_selected=display,
+                wrong_candidate_selected=[r for r in transitions if r['carrier']=='prompt_last' and r['mode'] in ('real','real_minus_gray') and r['subset']=='ALL' and r['task'] in ('D','O') and r['layer'] in selected],
                 caveats=['Centroid readout is descriptive; onset depends on reader sensitivity.',
                          'D/O targets are final native generation labels, not independent intermediate decisions.',
                          'Conditioning on actual labels is an oracle analysis, not an inference method.',
@@ -464,7 +490,7 @@ def probe(a,out):
                          'Pair tests are within the same held-out mapping fold; pairs are correlated.',
                          'Fixed random sketch can reduce readout sensitivity; use projection-dim 0 for full-width confirmation.'])
     e1.json_write(out/'formation_report.json',report)
-    print(json.dumps({k:v for k,v in report.items() if k not in ('prompt_last_selected','layers')},indent=2),flush=True)
+    print(json.dumps({k:v for k,v in report.items() if k not in ('prompt_last_selected','wrong_candidate_selected','layers')},indent=2),flush=True)
     print('\n=== PROMPT-LAST READOUT (balanced accuracy; chance and coverage in CSV) ===')
     print('mode layer '+' '.join(f'{t:>13s}' for t in TASKS))
     index={(r['mode'],r['layer'],r['task']):r for r in display}
@@ -472,6 +498,12 @@ def probe(a,out):
         for l in sorted(set(layers)&selected):
             vals=[index[mode,l,t]['balanced_accuracy'] for t in TASKS]
             print(f'{mode:15s} {l:3d} '+' '.join(f'{v:13.4f}' if v is not None else f'{"NA":>13s}' for v in vals))
+    print('\n=== WRONG ANSWERS: ACTUAL CANDIDATE VS GT CANDIDATE (held-out reader) ===')
+    print('mode layer task n coverage actual_wins actual_minus_expected')
+    for r in report['wrong_candidate_selected']:
+        if r['n']:
+            print(f"{r['mode']:15s} {r['layer']:3d} {r['task']:2s} {r['n']:5d} "
+                  f"{r['coverage']:.3f} {r['actual_wins']:.4f} {r['actual_minus_expected']:+.4f}",flush=True)
     print('\n=== G2 STRICT CONDITIONAL PAIR ASSIGNMENT (chance=.5) ===')
     print('mode carrier layer task n_pairs accuracy tie_rate')
     for r in pair_curves:
