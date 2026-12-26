@@ -12,6 +12,7 @@ AV rounding terms; no normalized-per-layer states in the additive analysis.
 """
 from __future__ import annotations
 import argparse
+import csv
 import itertools
 import json
 import re
@@ -81,7 +82,7 @@ def select(a,meta,read,by):
     train_p=set(maps[:len(maps)//2].tolist())
     train=[m for m in meta if str(m['image_id']) in train_i]
     test=[m for m in meta if str(m['image_id']) not in train_i]
-    donors=[]
+    donors=[]; donor_shortfalls=[]
     for s,o in itertools.product(REL,LETTERS):
         cand=[(m,r) for m in train if m['gt']==s for r in by[m['sid']].values()
               if r['condition_id'] in train_p and r['correct'] and r['pred_letter']==o
@@ -101,7 +102,8 @@ def select(a,meta,read,by):
                 if len(cell)>=a.donors_per_cell: break
             if not added: break
         if len(cell)<3 or len({r['condition_id'] for m,r in cell})<2:
-            raise RuntimeError(f'Insufficient donor support {s}/{o}: {len(cell)}')
+            donor_shortfalls.append(dict(S=s,O=o,n=len(cell),n_mappings=len({r['condition_id'] for m,r in cell})))
+            continue
         donors.extend(dict(sid=m['sid'],condition_id=r['condition_id'],S=s,O=o) for m,r in cell)
     candidates=defaultdict(list)
     for m in test:
@@ -143,7 +145,7 @@ def select(a,meta,read,by):
         if not changed: break
     if not picked: raise RuntimeError('No eligible held-out questions')
     return dict(train_images=sorted(train_i),train_mappings=sorted(train_p),donors=donors,
-                test=sorted(picked,key=lambda p:p['sid']),requested=a.limit,
+                test=sorted(picked,key=lambda p:p['sid']),requested=a.limit,donor_shortfalls=donor_shortfalls,
                 eligible_remaining={f'{g}/{s}':len(v) for (g,s),v in candidates.items()})
 
 
@@ -171,7 +173,7 @@ def positions(run,batch,m,mp):
 
 
 def donor_basis(a,run,meta,recs,by,plan,anchors,out):
-    cells=defaultdict(list); audit=[]
+    cells=defaultdict(list); support=defaultdict(set); audit=[]
     for p in tqdm(plan['donors'],desc='Full-width decision donors'):
         m=meta[p['sid']]; row=by[p['sid']][p['condition_id']]
         with run.rm.make_real_image(recs[p['sid']]) as im:
@@ -179,17 +181,22 @@ def donor_basis(a,run,meta,recs,by,plan,anchors,out):
             score,states=run.forward(batch,row['mapping'],p['S'],pos,anchors)
         agree=score['restricted_pred_relation']==p['S']
         audit.append(dict(**p,restricted_correct=bool(agree)))
-        if agree: cells[p['S'],p['O']].append(np.stack([states[l]['last'] for l in anchors]))
+        if agree:
+            cells[p['S'],p['O']].append(np.stack([states[l]['last'] for l in anchors]))
+            support[p['S'],p['O']].add(p['condition_id'])
     mus={}
     for s,o in itertools.product(REL,LETTERS):
         z=cells[s,o]
-        if len(z)<3: raise RuntimeError(f'Donor support after forward check {s}/{o}: {len(z)}')
-        mus[s,o]=np.mean(z,axis=0,dtype=np.float64)
-    weights=[]; centers=[]; scales=[]; ranks=[]; orth=[]
+        if len(z)>=3 and len(support[s,o])>=2: mus[s,o]=np.mean(z,axis=0,dtype=np.float64)
+    good=[s for s in REL if all((s,o) in mus for o in LETTERS)]
+    weights=[]; centers=[]; scales=[]; ranks=[]; orth=[]; basis_relations=[]
     for gt in REL:
         # Common coordinate for G2 pair, exclude GT relation. Centered
         # prototypes have rank <=3. Scale common across four letters.
-        mu=np.stack([np.mean([mus[s,o] for s in REL if s!=gt],axis=0) for o in LETTERS],axis=1)
+        rels=[s for s in good if s!=gt]
+        if len(rels)<2: raise RuntimeError(f'Need >=2 fully supported donor relations excluding {gt}; available={good}. Try another split seed or more donors.')
+        basis_relations.append(rels)
+        mu=np.stack([np.mean([mus[s,o] for s in rels],axis=0) for o in LETTERS],axis=1)
         center=mu.mean(1); M=mu-center[:,None,:]
         scale=np.sqrt(np.mean(np.sum(M*M,axis=-1),axis=1))
         if np.any(scale<1e-6): raise RuntimeError('Degenerate decision basis')
@@ -201,7 +208,7 @@ def donor_basis(a,run,meta,recs,by,plan,anchors,out):
             U.append(vt[:3].T); rank.append(k)
         weights.append((M/scale[:,None,None]**2).transpose(0,2,1))
         centers.append(center); scales.append(scale); ranks.append(rank); orth.append(U)
-    e6.save_json(out/'donor_audit.json',audit)
+    e6.save_json(out/'donor_audit.json',dict(rows=audit,relations_by_excluded_gt=dict(zip(REL,basis_relations)),shortfalls=plan['donor_shortfalls']))
     atomic_npz(out/'decision_basis.npz',W=np.asarray(weights,dtype=np.float32),center=np.asarray(centers,dtype=np.float32),
                scale=np.asarray(scales),U=np.asarray(orth,dtype=np.float32),ranks=np.asarray(ranks),
                anchors=np.array(anchors),counts=np.array([[len(cells[s,o]) for o in LETTERS] for s in REL]))
@@ -476,7 +483,13 @@ def aggregate(out,plan,anchors):
             if p['group']=='G2':
                 for k,ss in pairs.items():
                     if set(ss)=={'correct','wrong'}: add(k,ss['correct']-ss['wrong'])
-    rows=[]; layer_rows=[]; region_rows=[]; state_rows=[]
+    rows=[]; layer_rows=[]; state_rows=[]
+    # Stream the largest table rather than keeping millions of Python dicts.
+    regional_path=out/'regional_curve.csv'
+    regional_tmp=regional_path.with_suffix('.csv.tmp')
+    regional_file=regional_tmp.open('w',newline='',encoding='utf-8')
+    regional_writer=csv.DictWriter(regional_file,fieldnames=['phase','subset','anchor','source','kind','alpha','field','n_questions','layer','head','region','mean','sd'])
+    regional_writer.writeheader()
     for (phase,subset,anchor,source,kind,alpha,field),(total,sq,n) in sorted(sums.items()):
         mean=total/n; sd=np.sqrt(np.maximum(sq/n-mean**2,0.))
         base=dict(phase=phase,subset=subset,anchor=anchor,source=source,kind=kind,alpha=alpha,field=field,n_questions=n)
@@ -484,7 +497,7 @@ def aggregate(out,plan,anchors):
             for l,v in enumerate(mean): state_rows.append(dict(**base,layer=l-1,mean=float(v),sd=float(sd[l])))
         elif field in ('regions','routing','value','mass'):
             for l,h,r in np.ndindex(mean.shape):
-                region_rows.append(dict(**base,layer=l,head=h,region=REGIONS[r],mean=float(mean[l,h,r]),sd=float(sd[l,h,r])))
+                regional_writer.writerow(dict(**base,layer=l,head=h,region=REGIONS[r],mean=float(mean[l,h,r]),sd=float(sd[l,h,r])))
             for l in range(len(mean)):
                 layer_rows.append(dict(**base,layer=l,component='all_regions_heads',mean=float(mean[l].sum())))
         else:
@@ -498,7 +511,8 @@ def aggregate(out,plan,anchors):
                     for h,name in enumerate(names[H:],H):
                         layer_rows.append(dict(**base,layer=l,component=name,mean=float(mean[l,h])))
                     layer_rows.append(dict(**base,layer=l,component='total',mean=float(mean[l].sum())))
-    for name,data in [('component_curve.csv',rows),('layer_curve.csv',layer_rows),('regional_curve.csv',region_rows),
+    regional_file.close(); regional_tmp.replace(regional_path)
+    for name,data in [('component_curve.csv',rows),('layer_curve.csv',layer_rows),
                       ('state_curve.csv',state_rows),('source_audit.csv',source_rows),('capture_audit.csv',audits)]:
         e6.write_csv(out/name,data)
     if not complete: raise RuntimeError('No completed samples')
@@ -506,6 +520,7 @@ def aggregate(out,plan,anchors):
     report=dict(n=len(complete),expected=len(plan['test']),complete_sids=complete,anchors=anchors,
                 groups=dict(Counter(p['group'] for p in plan['test'] if p['sid'] in complete)),
                 n_prompts=len(audits),replay_restricted_agreement=avg('agree',audits),
+                donor_support=json.loads((out/'donor_audit.json').read_text())['relations_by_excluded_gt'],
                 max_residual_relative=max(r['residual_relative'] for r in audits),
                 max_av_relative=max(r['av_relative'] for r in audits),
                 max_row_sum_error=max(r['row_sum_error'] for r in audits),
@@ -538,12 +553,16 @@ def aggregate(out,plan,anchors):
         for l in ls:
             k=('natural','G2_gap',anchor,-1,'none',0.,'natural',l)
             print(anchor,l,*(f'{lu.get((*k,c),float("nan")):+.6f}' for c in ('attention_heads','MLP','total')))
-    print('\n=== SPATIAL RESPONSE: ALL LAYERS, ALL QUESTIONS ===')
+    print('\n=== SPATIAL RESPONSE: SELECTED TERMINAL VIEW (ALL LAYERS IN CSV) ===')
     print('anchor source kind alpha layer attention mlp routing value av_rounding total')
+    max_dose=max(x['alpha'] for x in source_rows)
+    final_layer=max(x['layer'] for x in layer_rows)
     for r in layer_rows:
         if r['phase']!='response' or r['subset']!='ALL' or r['field']!='component' or r['component']!='total': continue
         a,k,kind,alpha,l=[r[t] for t in ('anchor','source','kind','alpha','layer')]
         if l<=k: continue
+        # Compact terminal view; full layer/anchor/dose/control results in CSV.
+        if a!=anchors[0] or alpha!=max_dose or l not in sorted(set([k+1,20,23,24,25,26,27,28,29,30,32,35,final_layer])): continue
         prefix=('response','ALL',a,k,kind,alpha)
         vals=[lu.get((*prefix,'component',l,c),float('nan')) for c in ('attention_heads','MLP')]
         vals.extend(lu.get((*prefix,f,l,'all_regions_heads'),float('nan')) for f in ('routing','value'))
