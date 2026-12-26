@@ -181,7 +181,7 @@ def factorial(ca,cb):
     r['n_blocks']=len(blocks)
     scale=r['distance_scale']
     for k in ('spatial','decision'):
-        r[k+'_gap_normalized']=r[k+'_gap']/scale if scale is not None and scale>1e-10 else None
+        r[k+'_gap_normalized']=r[k+'_gap']/scale if scale is not None and scale>1e-6 else None
     r['decision_minus_spatial']=r['decision_gap_normalized']-r['spatial_gap_normalized'] if r['decision_gap_normalized'] is not None else None
     return r
 
@@ -219,8 +219,10 @@ def normalize(f,m,aa,bb,kind):
     for mask in (aa,bb):
         for mp in np.unique(m['condition_id'][mask]):
             ix=np.flatnonzero(mask&(m['condition_id']==mp))
-            z[ix]-=z[ix].mean(0)
-    return unit(z)
+            z[ix]-=z[ix].mean(0,dtype=np.float64).astype(np.float32)
+    # Do not magnify roundoff in constant/zero features into unit vectors.
+    n=np.linalg.norm(z,axis=1,keepdims=True)
+    return np.where(n>1e-6,z/np.maximum(n,1e-6),0.).astype(np.float32)
 
 
 def transfer_plans(m,train,test,a):
@@ -297,7 +299,7 @@ def aggregate(rows,keys):
     for r in rows: groups[tuple(r[k] for k in keys)].append(r)
     result=[]
     for k,rs in sorted(groups.items()):
-        row=dict(zip(keys,k),n_repeats=len(rs))
+        row=dict(zip(keys,k),n_repeats=len({r['repeat'] for r in rs}),n_split_directions=len(rs))
         for f in rs[0]:
             if f in keys or f in ('repeat','side'): continue
             vs=[r[f] for r in rs if r[f] is not None]
@@ -347,7 +349,7 @@ def main():
                 for axis,name in ((1,'decision'),(0,'spatial')):
                     d,dd=directions(ca,cb,axis)
                     dirs.append(dict(**base,repeat=rep,subset=g,axis=name,**d))
-                    if carrier=='prompt_last' and g in ('ALL','correct','wrong'):
+                    if carrier=='prompt_last' and kind=='raw' and g in ('ALL','correct','wrong'):
                         details.extend(dict(**base,repeat=rep,subset=g,axis=name,**v) for v in dd)
             for side,p,test in (('a_to_b',tp[0],bb),('b_to_a',tp[1],aa)):
                 zs,support=transfer(z,p,m)
