@@ -569,6 +569,22 @@ def aggregate(out,plan,anchors):
         vals.append(lu.get((*prefix,'av_rounding',l,'attention_heads'),float('nan')))
         vals.append(r['mean'])
         print(a,k,kind,alpha,l,*(f'{v:+.6f}' for v in vals))
+    print('\n=== HEAD WRITERS: LARGEST SIGNED G2 GAP MAGNITUDES ===')
+    print('anchor layer head mean sd')
+    for anchor in anchors:
+        hrows=[r for r in rows if r['phase']=='natural' and r['subset']=='G2_gap'
+               and r['anchor']==anchor and r['field']=='natural' and r['component'].startswith('H')]
+        for r in sorted(hrows,key=lambda r:abs(r['mean']),reverse=True)[:12]:
+            print(anchor,r['layer'],r['component'],f"{r['mean']:+.6f}",f"{r['sd']:.6f}")
+    print('\n=== SPATIAL-RESPONSIVE HEADS: TOP 10 PER SOURCE ===')
+    print('anchor source alpha layer head signed_response sd')
+    for k in sorted({r['source'] for r in source_rows}):
+        hrows=[r for r in rows if r['phase']=='response' and r['subset']=='ALL' and
+               r['anchor']==anchors[0] and r['source']==k and r['kind']=='spatial' and
+               r['alpha']==max_dose and r['field']=='component' and r['layer']>k and
+               r['component'].startswith('H')]
+        for r in sorted(hrows,key=lambda r:abs(r['mean']),reverse=True)[:10]:
+            print(anchors[0],k,max_dose,r['layer'],r['component'],f"{r['mean']:+.6f}",f"{r['sd']:.6f}")
     print(f'[DONE] {out}',flush=True)
 
 
