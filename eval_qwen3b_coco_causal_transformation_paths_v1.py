@@ -228,7 +228,7 @@ def mix(base,donor,part,device):
     """
     if base['groups']!=donor['groups'] or base['head_dim']!=donor['head_dim'] or not torch.equal(base['mask'],donor['mask']):
         raise RuntimeError('Mismatched attention structure')
-    if part=='ATTN': return donor['z'].clone(),dict(av_rel=0.,pattern_l1=0.,patch_norm=delta_norm(donor['z'],base['z']))
+    if part=='ATTN': return donor['z'].clone(),dict(av_rel=0.,pattern_l1=0.,patch_norm=delta_norm(donor['z'],base['z']),endpoint_z_error=0.)
     with torch.inference_mode():
         b={k:base[k].to(device) for k in ('q','k','v','A','mask','z')}
         d={k:donor[k].to(device) for k in ('q','k','v','A','mask','z')}
@@ -253,7 +253,7 @@ def mix(base,donor,part,device):
             ref=av(pp,b['v'],groups)
         else: ref=native
         hybrid=av(A,V,groups)
-        edited=(b['z'].float()+hybrid.float()-ref.float()).to(b['z'].dtype)
+        edited=(b['z'].float()+(hybrid.float()-ref.float())).to(b['z'].dtype)
         return cp(edited),dict(av_rel=avrel,pattern_l1=l1,patch_norm=delta_norm(edited,b['z']),
                                endpoint_z_error=delta_norm(native,b['z']))
 
@@ -289,7 +289,7 @@ def make_patch(l,condition,b,d,device):
     else: cur,donor=d,b
     p=dict(layer=l,expected_z=cur['z'])
     part=condition.split('_')[1]
-    audit=dict(av_rel=0.,pattern_l1=0.,patch_norm=0.)
+    audit=dict(av_rel=0.,pattern_l1=0.,patch_norm=0.,endpoint_z_error=0.)
     if part=='MLP':
         p['mlp']=donor['m']; p['expected_mlp']=cur['m']
         audit['patch_norm']=delta_norm(donor['m'],cur['m'])
@@ -314,9 +314,18 @@ def trace_one(a,run,m,rec,by,p,sp,basis,cfg,receivers,out):
             clean=cap.forward(batch,row,gt,pos,targets=receivers)
             J0=e8.margin(clean['score'],gt,foil)
             if abs(J0-olditem['clean_margin'])>.125: raise RuntimeError('E8 clean replay mismatch')
+            # A no-op actual Forward must reproduce clean logits and states.
+            check_layer=receivers[0]; bb=clean['rec'][check_layer]
+            noop=cap.forward(batch,row,gt,pos,patch=dict(layer=check_layer,z=bb['z'],mlp=bb['m'],
+                                                        expected_z=bb['z'],expected_mlp=bb['m']))
+            noop_margin_error=abs(e8.margin(noop['score'],gt,foil)-J0)
+            noop_state_error=float(np.max(np.abs(noop['states']-clean['states'])))
+            if noop_margin_error>.125 or noop_state_error>1e-4:
+                raise RuntimeError(f'No-op Forward mismatch {sid}/{j}: {noop_margin_error}/{noop_state_error}')
             pk=f'p{j}'; arrays[pk+'_clean']=clean['states']
             item=dict(side=pp['side'],correct=olditem['correct'],condition_id=pp['condition_id'],
-                      clean_margin=J0,clean_pred=clean['score']['restricted_pred_relation'],responses=[])
+                      clean_margin=J0,clean_pred=clean['score']['restricted_pred_relation'],
+                      noop_margin_error=noop_margin_error,noop_state_error=noop_state_error,responses=[])
             for source,kind,alpha in itertools.product(a.sources,a.kinds,a.doses):
                 targets=[l for l in receivers if l>source]
                 if not targets: continue
@@ -335,9 +344,13 @@ def trace_one(a,run,m,rec,by,p,sp,basis,cfg,receivers,out):
                 if replay>.125: raise RuntimeError(f'E8 edited replay mismatch {sid}/{tag}: {replay}')
                 full=(jp-jm)/(2*alpha)
                 arrays[tag+'_full']=(plus['states']-minus['states'])/(2*alpha)
+                oldlast=old[tag+'_last'].reshape(-1,len(anchors),4)
+                state_replay=float(np.max(np.abs(arrays[tag+'_full']-(oldlast[...,g]-oldlast[...,f]))))
+                if state_replay>1e-3: raise RuntimeError(f'E8 trajectory replay mismatch {sid}/{tag}: {state_replay}')
                 src_ratio=e8.norm((plus['observed']['source_obj']-minus['observed']['source_obj'])/(2*alpha))/max(e8.norm(v),1e-12)
                 response=dict(source=source,kind=kind,alpha=alpha,tag=tag,full_gain=full,
-                              full_plus=jp,full_minus=jm,source_ratio=src_ratio,replay_error=replay,layers=[])
+                              full_plus=jp,full_minus=jm,source_ratio=src_ratio,replay_error=replay,
+                              state_replay_error=state_replay,layers=[])
                 for l in targets:
                     b=clean['rec'][l]; dp=plus['rec'][l]; dm=minus['rec'][l]
                     fp=mlp_factorial(run,l,b,dp,cap.W); fm=mlp_factorial(run,l,b,dm,cap.W)
@@ -368,6 +381,8 @@ def trace_one(a,run,m,rec,by,p,sp,basis,cfg,receivers,out):
                             max_av_rel=max(x['av_rel'] for x in mix_audits),
                             max_pattern_l1=max(x['pattern_l1'] for x in mix_audits),
                             patch_norm_mean=float(np.mean([x['patch_norm'] for x in mix_audits])),
+                            endpoint_z_error_max=max(x['endpoint_z_error'] for x in mix_audits),
+                            actual_patch_norm_mean=float(np.mean([x.get('patched_z_delta',x.get('patched_mlp_delta',0.)) for x in obs])),
                             max_replay_z_rel=max(x['replay_z_rel'] for x in obs),
                             z_exact=all(x['replay_z_exact'] for x in obs)))
                     response['layers'].append(result)
@@ -435,7 +450,10 @@ def summary(out,settings,nboot):
                                     values[f'attn_a{anc}']=r['attention_response'][ai]
                                 audit.append(dict(**desc,max_av_rel=r['max_av_rel'],max_pattern_l1=r['max_pattern_l1'],
                                                   max_replay_z_rel=r['max_replay_z_rel'],z_exact=r['z_exact'],
-                                                  patch_norm_mean=r['patch_norm_mean'],source_ratio=src['source_ratio'],
+                                                  patch_norm_mean=r['patch_norm_mean'],actual_patch_norm_mean=r['actual_patch_norm_mean'],
+                                                  endpoint_z_error_max=r['endpoint_z_error_max'],source_ratio=src['source_ratio'],
+                                                  state_replay_error=src['state_replay_error'],noop_margin_error=item['noop_margin_error'],
+                                                  noop_state_error=item['noop_state_error'],
                                                   e8_replay_error=src['replay_error'],mlp_endpoint_rel=lrec['mlp_endpoint_rel']))
                             raw.append(dict(**desc,**values))
                             base=(k,kind,alpha,l,condition)
@@ -484,6 +502,9 @@ def summary(out,settings,nboot):
     report=dict(n=len(complete),expected=len(settings['sids']),n_prompts=len({(r['sid'],r['side']) for r in raw}),
                 anchors=settings['anchors'],sources=settings['sources'],receivers=settings['receivers'],
                 max_e8_replay_error=max(r['e8_replay_error'] for r in audit),
+                max_e8_state_replay_error=max(r['state_replay_error'] for r in audit),
+                max_noop_margin_error=max(r['noop_margin_error'] for r in audit),
+                max_noop_state_error=max(r['noop_state_error'] for r in audit),
                 max_av_relative=max(r['max_av_rel'] for r in audit),
                 max_pattern_l1=max(r['max_pattern_l1'] for r in audit),
                 max_mlp_endpoint_relative=max(r['mlp_endpoint_rel'] for r in audit),
@@ -593,7 +614,7 @@ def main():
             for f in (out/'samples').glob('*.npz'): f.unlink()
         e6.save_json(config_path,settings)
     n_prompts=sum(len(p['prompts']) for p in selected)
-    n_forwards=n_prompts*(1+sum(2+2*(len(CONDITIONS)-1)*sum(l>k for l in receivers)
+    n_forwards=n_prompts*(2+sum(2+2*(len(CONDITIONS)-1)*sum(l>k for l in receivers)
                                 for k,_,_ in itertools.product(a.sources,a.kinds,a.doses)))
     print(f'[E10] questions={len(selected)} prompts={n_prompts} sources={a.sources} receivers={receivers} planned_forwards={n_forwards}',flush=True)
     for p in tqdm(selected,desc='Causal pathway tracing'):
