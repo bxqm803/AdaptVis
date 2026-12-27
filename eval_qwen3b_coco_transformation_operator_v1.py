@@ -393,7 +393,7 @@ def summarize(out,settings,spaces):
     # Report mean of per-prompt metrics, plus matrices of mean responses.
     # Cross-mapping prediction uses other mappings of the SAME question,
     # not a global held-out model fit.
-    sums={}; mat_sums={}; consist={}; lin={}; audits=[]; completed=[]; perq=[]
+    sums={}; mat_sums={}; consist={}; lin={}; audits=[]; completed=[]; perq=[]; reader_rows=[]; src_rows=[]
     anchors=settings['anchors']
     def add(dst,k,x):
         x=np.asarray(x,dtype=np.float64); valid=np.isfinite(x)
@@ -411,8 +411,16 @@ def summarize(out,settings,spaces):
             meta=json.loads(str(data['metadata'].item())); completed.append(sid)
             qm=defaultdict(list); qt=defaultdict(list); ql=defaultdict(list); mapping_cache=defaultdict(list)
             dose_cache=defaultdict(dict)
-            for item in meta['prompts']:
+            for j,item in enumerate(meta['prompts']):
                 group=meta['group']; correct=item['correct']
+                pk=f'p{j}'
+                clean=data[pk+'_clean_state']
+                actual=LETTERS.index(item['mapping'][item['clean_pred']]); expected=LETTERS.index(item['mapping'][meta['gt']])
+                for ai,anc in enumerate(anchors):
+                    pred=int(np.argmax(clean[anc+1,ai]))
+                    reader_rows.append(dict(sid=sid,group=group,condition_id=item['condition_id'],anchor=anc,
+                                            correct=correct,actual_match=pred==actual,expected_match=pred==expected,
+                                            predicted_letter=LETTERS[pred],actual_letter=LETTERS[actual],expected_letter=LETTERS[expected]))
                 subs=['ALL',group,'correct' if correct else 'wrong']
                 if group=='G2': subs.append('G2_correct' if correct else 'G2_wrong')
                 perm=[LETTERS.index(item['mapping'][r]) for r in REL]
@@ -420,6 +428,15 @@ def summarize(out,settings,spaces):
                     k,kind,alpha,rank,tag=[z[t] for t in ('source','kind','alpha','rank','tag')]
                     space=spaces[k]; C=space['C']; target=space['target']
                     coords=data[tag+'_coords']; X=data[tag+'_actual_input'][:rank].astype(np.float64)
+                    sr=data[tag+'_source_readout'].astype(np.float64)
+                    # Frozen E2 cosine reader is in semantic order already.
+                    # Its finite-difference operator is a source calibration,
+                    # never reinterpreted as a downstream letter reader.
+                    srJ=(sr[:rank,1]-sr[:rank,2])/(2*alpha)
+                    srT=center(C@srJ)
+                    src_rows.append(dict(sid=sid,group=group,condition_id=item['condition_id'],source=k,kind=kind,alpha=alpha,
+                                         correct=correct,clean_semantic_match=int(np.argmax(sr[0,0]))==REL.index(meta['gt']),
+                                         **dict(zip(METRICS,map(float,matrix_metrics(srT,C,target))))))
                     audits.append(dict(sid=sid,group=group,condition_id=item['condition_id'],
                                        correct=correct,replay_agree=item['replay_agree'],**z))
                     # Nominal coordinate derivatives. Actual BF16 edit
@@ -531,9 +548,20 @@ def summarize(out,settings,spaces):
             nonlinear.append(dict(source=k,kind=kind,alpha=alpha,field=name,subset=sub,layer=l,anchor=anchor,
                                   n_questions=v[2],**dict(zip(cols,map(float,x[i,j])))))
     for name,data in [('operator_metrics.csv',rows),('mapping_consistency.csv',cons),
-                      ('operator_nonlinearity.csv',nonlinear),('operator_audit.csv',audits),('operator_question_metrics.csv',perq)]:
+                      ('operator_nonlinearity.csv',nonlinear),('operator_audit.csv',audits),('operator_question_metrics.csv',perq),('reader_validation.csv',reader_rows),('source_readout_operator.csv',src_rows)]:
         csvwrite(out/name,data)
-    rep=dict(n=len(completed),expected=len(settings['sids']),n_prompts=len({(x['sid'],x['condition_id']) for x in audits}),
+    # Reader validation is averaged within each question before averaging
+    # questions, and reported separately at each native anchor.
+    read_report={}
+    for anc in anchors:
+        for sub in ('ALL','correct','wrong'):
+            rr=[r for r in reader_rows if r['anchor']==anc and (sub=='ALL' or r['correct']==(sub=='correct'))]
+            qq=defaultdict(list)
+            for r in rr: qq[r['sid']].append([r['actual_match'],r['expected_match']])
+            if qq:
+                v=np.mean([np.mean(v,axis=0) for v in qq.values()],axis=0)
+                read_report[f'{anc}/{sub}']=dict(n_questions=len(qq),actual_accuracy=float(v[0]),expected_accuracy=float(v[1]))
+    rep=dict(n=len(completed),expected=len(settings['sids']),reader_validation=read_report,n_prompts=len({(x['sid'],x['condition_id']) for x in audits}),
              anchors=anchors,source_ranks={str(k):spaces[k]['rank'] for k in settings['sources']},
              replay_agreement=float(np.mean([x['replay_agree'] for x in audits])),
              max_additivity=max(x['max_additivity'] for x in audits),max_qk_l1=max(x['max_qk_l1'] for x in audits),
@@ -549,6 +577,11 @@ def summarize(out,settings,spaces):
                       'Last query only; fixed reader anchor geometry can change by layer.',
                       'Mapping LOO predicts within question from other held-out mappings; no cross-question generalization claim.'])
     e6.save_json(out/'operator_report.json',rep); print(json.dumps(rep,indent=2),flush=True)
+    print('\n=== SOURCE READOUT OPERATOR: ALL ===')
+    print('source kind alpha n strength alignment diag_gap clean_semantic_match')
+    sq=defaultdict(lambda:defaultdict(list))
+    for r in src_rows: sq[(r['source'],r['kind'],r['alpha'])][r['sid']].append([r[x] for x in ('strength','alignment','diag_minus_off','clean_semantic_match')])
+    for key,qs in sorted(sq.items()): print(*key,len(qs),*(f'{v:+.5f}' for v in meanlist([meanlist(v) for v in qs.values()])))
     print('\n=== OPERATOR EVOLUTION: PRIMARY ANCHOR ===')
     print('source kind alpha field layer strength alignment diag_gap row_top1 eff_rank')
     for r in rows:
