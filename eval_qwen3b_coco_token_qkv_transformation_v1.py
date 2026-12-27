@@ -33,7 +33,7 @@ SUBSETS=('ALL','G1','G2','G3','G4','correct','wrong','G2_correct','G2_wrong')
 
 def args():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--phase',choices=['all','trace','summary'],default='all')
+    p.add_argument('--phase',choices=['all','trace','summary','selftest'],default='all')
     p.add_argument('--e1-dir',default='output/di_e1_all440')
     p.add_argument('--e2-dir',default='output/di_e2_tracking')
     p.add_argument('--e8-dir',default='output/di_e8_computation')
@@ -282,7 +282,7 @@ def trace_one(a,run,m,rec,by,p,sp,basis,cfg,out):
                     prev=old[tag+'_'+name]
                     prev=prev.reshape(*prev.shape[:-1],len(anchors),4)
                     prev=prev[...,g]-prev[...,f]
-                    curr=np.stack([score[idx,:,:,region==ri,:].sum(2,dtype=np.float64)
+                    curr=np.stack([score[idx][:,:,region==ri,:].sum(2,dtype=np.float64)
                                    for ri in range(len(e8.REGIONS))],axis=2)
                     checks[name+'_e8_max_abs']=float(np.max(np.abs(curr-prev)))
                     checks[name+'_e8_relative']=e8.norm(curr-prev)/max(e8.norm(prev),1e-12)
@@ -310,7 +310,7 @@ def summary(out,settings):
     # Accumulate per question first. Absolute metrics computed per prompt
     # BEFORE averaging, so cancellation across the two G2 prompts does not
     # masquerade as low response. All sums are signed GT-foil coordinates.
-    totals={}; types={}; heads={}; audits=[]; top=[]; completed=[]
+    totals={}; types={}; heads={}; masses={}; audits=[]; top=[]; completed=[]
     anchors=settings['anchors']
     def add(dst,key,value):
         v=np.asarray(value,dtype=np.float64)
@@ -321,18 +321,32 @@ def summary(out,settings):
         if not f.exists(): continue
         with np.load(f,allow_pickle=False) as data:
             meta=json.loads(str(data['metadata'].item())); completed.append(sid)
-            qtot=defaultdict(list); qtypes=defaultdict(list); qheads=defaultdict(list)
+            qtot=defaultdict(list); qtypes=defaultdict(list); qheads=defaultdict(list); qmass=defaultdict(list)
             for item in meta['prompts']:
                 tokens=item['tokens']; group=meta['group']
                 subs=['ALL',group,'correct' if item['correct'] else 'wrong']
                 if group=='G2': subs.append('G2_correct' if item['correct'] else 'G2_wrong')
                 # Type and semantic-role tags are separate from E8 regions.
-                categories=sorted({t['role']+'/'+t['type'] for t in tokens})
+                categories={cat:np.array([t['role']+'/'+t['type']==cat for t in tokens])
+                            for cat in sorted({t['role']+'/'+t['type'] for t in tokens})}
+                categories.update({'ROLE/'+role:np.array([t['role']==role for t in tokens])
+                                   for role in ('GT','FOIL','OTHER','NONE','MIXED')})
                 # Absent category contributes zero for a prompt/question,
                 # not exclusion: aggregate below with common denominator.
                 for z in item['responses']:
                     tag=z['tag']; score=data[tag+'_score'].astype(np.float64)
                     audits.append(dict(sid=sid,group=group,side=item['side'],**z))
+                    mass=data[tag+'_mass'].astype(np.float64)
+                    # Raw probability-mass changes independent of V/output
+                    # projection. GT/foil roles and token types use the same
+                    # masks as projected contributions.
+                    for fi,field in enumerate(FIELDS[:4]):
+                        for cat,ix in categories.items():
+                            v=mass[fi][:,:,ix]
+                            h=v.sum(2); l=h.sum(1)
+                            met=np.stack([l,np.abs(l),np.abs(h).sum(1),np.abs(v).sum((1,2))],axis=-1)
+                            for sub in subs:
+                                qmass[(z['source'],z['kind'],z['alpha'],field,sub,cat)].append(met)
                     for ai,anchor in enumerate(anchors):
                         for fi,field in enumerate(FIELDS):
                             v=score[fi,...,ai] # [L,H,T]
@@ -346,8 +360,7 @@ def summary(out,settings):
                                 key=(*base,sub)
                                 qtot[key].append(metrics); qheads[key].append(hm)
                             # For each type: signed and absolute token mass.
-                            for cat in categories:
-                                ix=np.array([t['role']+'/'+t['type']==cat for t in tokens])
+                            for cat,ix in categories.items():
                                 a=v[:,:,ix]; h=a.sum(2); u=h.sum(1)
                                 met=np.stack([u,np.abs(u),np.abs(h).sum(1),np.abs(a).sum((1,2))],axis=-1)
                                 for sub in subs: qtypes[(*base,sub,cat)].append(met)
@@ -366,6 +379,8 @@ def summary(out,settings):
                 # qtot includes all prompts for this key, even those not
                 # containing this category. Missing categories are zero.
                 add(types,k,np.sum(vs,axis=0)/len(qtot[k[:-1]]))
+            for k,vs in qmass.items():
+                add(masses,k,np.sum(vs,axis=0)/len(qtot[(anchors[0],*k[:-1])]))
     if not completed: raise RuntimeError('No E9 samples')
     prefix=['anchor','source','kind','alpha','field','subset']
     def stream(path,fields,iterator):
@@ -389,6 +404,13 @@ def summary(out,settings):
             for l,v in enumerate(sumv/n):
                 yield dict(zip(prefix,k[:-1]),category=k[-1],layer=l,n_questions=n,n_with_category=observed,
                            **dict(zip(cols,map(float,v))))
+    def mass_rows():
+        for k,(sumv,observed) in sorted(masses.items()):
+            n=totals[(anchors[0],*k[:-1])][1]
+            for l,v in enumerate(sumv/n):
+                yield dict(zip(['source','kind','alpha','field','subset','category'],k),layer=l,
+                           n_questions=n,n_with_category=observed,**dict(zip(cols,map(float,v))))
+    stream(out/'attention_mass_curve.csv',['source','kind','alpha','field','subset','category','layer','n_questions','n_with_category']+cols,mass_rows())
     stream(out/'layer_cancellation.csv',prefix+['layer','n_questions']+cols,layer_rows())
     stream(out/'head_cancellation.csv',prefix+['layer','head','n_questions','signed','abs_sample','abs_token'],head_rows())
     stream(out/'token_type_curve.csv',prefix+['category','layer','n_questions','n_with_category']+cols,type_rows())
@@ -423,14 +445,54 @@ def summary(out,settings):
         key=(anchors[0],source,'spatial',alpha,field,'ALL')
         if key not in totals: continue
         n=totals[key][1]
-        cand=[(k[-1],s[l]/n) for k,(s,_) in types.items() if k[:-1]==key and l<len(s)]
+        cand=[(k[-1],s[l]/n) for k,(s,_) in types.items() if k[:-1]==key and l<len(s) and not k[-1].startswith('ROLE/')]
         for cat,v in sorted(cand,key=lambda a:a[1][3],reverse=True)[:5]:
             print(source,alpha,l,field,cat,f'{v[0]:+.6f}',f'{v[3]:.6f}')
+    print('\n=== GT/FOIL ALIGNED ATTENTION MASS: SPATIAL ===')
+    print('source alpha layer field gt foil other (sum across heads)')
+    for source,alpha,l,field in itertools.product(settings['sources'],settings['alphas'],(27,29,31,32,34),('query','key','routing')):
+        key=(anchors[0],source,'spatial',alpha,field,'ALL')
+        if key not in totals or l<=source: continue
+        n=totals[key][1]
+        vals=[]
+        for role in ROLES:
+            item=masses.get((source,'spatial',alpha,field,'ALL','ROLE/'+role))
+            vals.append(float(item[0][l,0]/n) if item is not None else 0.)
+        print(source,alpha,l,field,*(f'{v:+.6f}' for v in vals))
     print(f'[DONE] {out}',flush=True)
 
 
+def selftest():
+    # CPU checks of actual implementation, no model download.
+    rng=np.random.default_rng(4)
+    H,T,D,K=4,7,8,2
+    q=rng.normal(size=(H,1,D)).astype(np.float32)
+    k=rng.normal(size=(2,T,D)).astype(np.float32)
+    v=rng.normal(size=(H,T,K)).astype(np.float32)
+    mask=np.zeros((1,T),dtype=np.float32); mask[:,-1]=-1e9
+    def make(q,k,v):
+        z=(q@np.repeat(k,2,axis=0).transpose(0,2,1)).squeeze(1)/np.sqrt(D)+mask
+        a=np.exp(z-z.max(1,keepdims=True)); a=a/a.sum(1,keepdims=True)
+        return dict(q=q,k=k,V=v,A=a.astype(np.float32),mask=mask,dtype='torch.float32',groups=2,head_dim=D)
+    m=make(q,k,v)
+    for p,zero in ((make(q+.3,k,v),1),(make(q,k+.2*rng.normal(size=k.shape).astype(np.float32),v),0),
+                   (make(q,k,v+.4),3)):
+        scores,mass,audits=decompose({1:p},{1:m},2,H,T,K,2.,'cpu')
+        assert np.max(np.abs(scores[zero]))<1e-6
+        assert np.max(np.abs(scores[0]+scores[1]+scores[2]-scores[3]))<1e-6
+        assert np.max(np.abs(scores[:,:,:, -1,:]))<1e-6
+        actual=(p['A'][...,None]*p['V']-m['A'][...,None]*m['V'])/4
+        assert np.max(np.abs(scores[3,1]+scores[4,1]-actual))<1e-6
+        assert audits[0]['endpoint_max_abs']<1e-6
+        region=np.arange(T)%2
+        assert scores[3][:,:,region==0,:].sum(2).shape==(2,H,K)
+    print('[SELFTEST] Q-only, K-only, V-only, masking and additive identities passed',flush=True)
+
+
 def main():
-    a=args(); out=Path(a.output_dir); root=Path(a.e8_dir); e2root=Path(a.e2_dir)
+    a=args()
+    if a.phase=='selftest': selftest(); return
+    out=Path(a.output_dir); root=Path(a.e8_dir); e2root=Path(a.e2_dir)
     if out.resolve() in (root.resolve(),e2root.resolve(),Path(a.e1_dir).resolve()): raise RuntimeError('Separate output required')
     out.mkdir(parents=True,exist_ok=True); (out/'samples').mkdir(exist_ok=True)
     config_path=out/'config.json'
