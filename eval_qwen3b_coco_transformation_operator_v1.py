@@ -324,28 +324,47 @@ def trace_one(a,run,m,rec,by,p,spaces,W,reader_center,anchors,cfg,out):
     e8.atomic_npz(out/'samples'/f'{sid}.npz',**arrays)
 
 
-def matrix_metrics(T,C,target):
-    """T [4 semantic prototype directions,4 output letters already aligned].
-    Centering yields rank<=3. Target = representable centered identity.
-    Alignment is signed cosine, not accuracy, and undefined at zero.
-    """
-    sv=np.linalg.svd(T,compute_uv=False); mass=sv.sum()
-    p=sv/mass if mass>1e-12 else sv*0
-    er=float(np.exp(-np.sum(p[p>0]*np.log(p[p>0])))) if mass>1e-12 else 0.
-    diag=np.diag(T); off=(T.sum(1)-diag)/3
-    tol=1e-10
-    active=norm(T)>tol
-    row_acc=float(np.mean(np.argmax(T,axis=1)==np.arange(4))) if active else float('nan')
-    align=cos(T,target) if active else float('nan')
-    # Compare against all incorrect mappings of the same response matrix.
-    # No permutation refitting of the target or test results.
-    null=[cos(T[:,perm],target) for perm in itertools.permutations(range(4)) if perm!=(0,1,2,3)] if active else []
-    return np.array([norm(T),align,float(np.mean(diag-off)),row_acc,er,
-                     float(sv[0]),float(sv[1]),float(sv[2]),
-                     float(np.mean(null)) if null else float('nan'),
-                     float(np.mean([align>x for x in null])) if null else float('nan')])
+PERMS=np.asarray([p for p in itertools.permutations(range(4)) if p!=(0,1,2,3)])
 METRICS=('strength','alignment','diag_minus_off','row_top1','effective_rank','sv1','sv2','sv3','null_alignment','mapping_percentile')
 
+
+def batch_cos(x,y):
+    dot=np.sum(x*y,axis=(-2,-1)); den=np.linalg.norm(x,axis=(-2,-1))*np.linalg.norm(y,axis=(-2,-1))
+    return np.divide(dot,den,out=np.full_like(dot,np.nan,dtype=float),where=den>1e-15)
+
+
+def relative_batch(x,y):
+    den=np.linalg.norm(x,axis=(-2,-1))+np.linalg.norm(y,axis=(-2,-1))
+    num=2*np.linalg.norm(x-y,axis=(-2,-1))
+    return np.divide(num,den,out=np.full_like(num,np.nan,dtype=float),where=den>1e-12)
+
+
+def matrix_metrics(T,C,target):
+    """Vectorized over arbitrary leading axes. T [...,4,4] aligned.
+    Alignment is signed cosine, not accuracy. Fractional top-1 ties.
+    Exact mapping null compares all 23 wrong column permutations.
+    """
+    T=np.asarray(T,dtype=np.float64); target=np.asarray(target,dtype=np.float64)
+    sv=np.linalg.svd(T,compute_uv=False); mass=sv.sum(-1)
+    p=np.divide(sv,mass[...,None],out=np.zeros_like(sv),where=mass[...,None]>1e-12)
+    er=np.where(mass>1e-12,np.exp(-np.sum(p*np.log(np.maximum(p,1e-300)),axis=-1)),0.)
+    diag=np.diagonal(T,axis1=-2,axis2=-1); off=(T.sum(-1)-diag)/3
+    strength=np.linalg.norm(T,axis=(-2,-1)); active=strength>1e-10
+    top=np.isclose(T,np.max(T,axis=-1,keepdims=True),rtol=1e-7,atol=1e-12)
+    row_acc=np.mean(np.diagonal(top,axis1=-2,axis2=-1)/top.sum(-1),axis=-1)
+    row_acc=np.where(active,row_acc,np.nan)
+    align=np.where(active,batch_cos(T,target),np.nan)
+    # Column permutation preserves Frobenius norm. Pre-permute target
+    # instead of constructing a large [...,23,4,4] response tensor.
+    null_targets=np.stack([target[:,np.argsort(p)] for p in PERMS])
+    ndot=np.einsum('...ij,pij->...p',T,null_targets)
+    denom=strength*norm(target)
+    null=np.divide(ndot,denom[...,None],out=np.full_like(ndot,np.nan),where=active[...,None])
+    nullmean=np.where(active,np.sum(np.nan_to_num(null),axis=-1)/len(PERMS),np.nan)
+    gt=align[...,None]
+    pct=np.where(active,np.mean((gt>null+1e-10)+.5*(np.abs(gt-null)<=1e-10),axis=-1),np.nan)
+    return np.stack([strength,align,np.mean(diag-off,axis=-1),row_acc,er,
+                     sv[...,0],sv[...,1],sv[...,2],nullmean,pct],axis=-1)
 
 def linear_errors(arr,coords,rank,alpha,even=None):
     # arr [direction, ... ,4], first rank nominal unit coordinates.
@@ -374,7 +393,7 @@ def summarize(out,settings,spaces):
     # Report mean of per-prompt metrics, plus matrices of mean responses.
     # Cross-mapping prediction uses other mappings of the SAME question,
     # not a global held-out model fit.
-    sums={}; mat_sums={}; consist={}; lin={}; audits=[]; completed=[]
+    sums={}; mat_sums={}; consist={}; lin={}; audits=[]; completed=[]; perq=[]
     anchors=settings['anchors']
     def add(dst,k,x):
         x=np.asarray(x,dtype=np.float64); valid=np.isfinite(x)
@@ -421,9 +440,7 @@ def summarize(out,settings,spaces):
                         T=center(T)
                         if 'logit' in name: T=T[None,None]
                         aligned=T[...,perm]
-                        ms=np.empty(T.shape[:2]+(len(METRICS),))
-                        for l,ai in np.ndindex(T.shape[:2]):
-                            ms[l,ai]=matrix_metrics(aligned[l,ai],C,target)
+                        ms=matrix_metrics(aligned,C,target)
                         base=(k,kind,alpha,name)
                         for sub in subs:
                             qm[(*base,sub)].append(ms)
@@ -439,7 +456,17 @@ def summarize(out,settings,spaces):
                             if name=='logit': er,rel,ratio=[np.asarray(x).reshape(1,1) for x in (er,rel,ratio)]
                             vals=np.stack([er,rel,ratio],axis=-1)
                             for sub in subs: ql[(*base,sub)].append(vals)
-            for key,vs in qm.items(): add(sums,key,meanlist(vs))
+            for key,vs in qm.items():
+                v=meanlist(vs); add(sums,key,v)
+                if key[3] in ('logit','state') and key[-1] in ('ALL','correct','wrong','G2_correct','G2_wrong'):
+                    k,kind,alpha,name,sub=key
+                    layers=[0] if name=='logit' else [l+1 for l in (24,27,29,31,32,34,35) if l+1<v.shape[0]]
+                    for i in layers:
+                        for j in range(v.shape[1]):
+                            perq.append(dict(sid=sid,image_id=meta['image_id'],group=meta['group'],gt=meta['gt'],
+                                             source=k,kind=kind,alpha=alpha,field=name,subset=sub,layer=(-1 if name=='logit' else i-1),
+                                             anchor=('logit' if name=='logit' else anchors[j]),n_mappings=len(vs),
+                                             **dict(zip(METRICS,map(float,v[i,j])))))
             for key,vs in qt.items(): add(mat_sums,key,np.mean(vs,axis=0))
             for key,vs in ql.items(): add(lin,key,meanlist(vs))
             for base,items in mapping_cache.items():
@@ -450,31 +477,22 @@ def summarize(out,settings,spaces):
                     # Leave-one-map-out: mean operator in semantic coordinates,
                     # predict held-out operator; compare raw-letter template.
                     Ts=np.stack([x[2] for x in use]); As=np.stack([x[3] for x in use]); n=len(use)
-                    vals=[]
-                    for i in range(n):
-                        predA=(As.sum(0)-As[i])/(n-1); predT=(Ts.sum(0)-Ts[i])/(n-1)
-                        met=np.empty(As.shape[1:3]+(4,))
-                        for l,ai in np.ndindex(As.shape[1:3]):
-                            y=As[i,l,ai]; x=predA[l,ai]
-                            err=2*norm(y-x)/max(norm(y)+norm(x),1e-12)
-                            met[l,ai]=[cos(y,x),cos(Ts[i,l,ai],predT[l,ai]),err,norm(x)]
-                        vals.append(met)
+                    predA=(As.sum(0)-As)/(n-1); predT=(Ts.sum(0)-Ts)/(n-1)
+                    vals=np.stack([batch_cos(As,predA),batch_cos(Ts,predT),relative_batch(As,predA),
+                                   np.linalg.norm(predA,axis=(-2,-1))],axis=-1)
                     add(consist,(*base,sub),meanlist(vals))
             # Compare dose-normalized matrices at the same prompt; alpha
             # choices are not independent observations.
             for (k,kind,name,cid),vals in dose_cache.items():
                 for a,b in itertools.combinations(sorted(vals),2):
                     x,y=vals[a],vals[b]
-                    met=np.empty(x.shape[:2]+(2,))
-                    for l,ai in np.ndindex(x.shape[:2]):
-                        xx,yy=x[l,ai],y[l,ai]
-                        met[l,ai]=[cos(xx,yy),2*norm(xx-yy)/max(norm(xx)+norm(yy),1e-12)]
+                    met=np.stack([batch_cos(x,y),relative_batch(x,y)],axis=-1)
                     # Use mapping-weighted within question for this key.
                     ql[(k,kind,a,name,f'dose:{b}')].append(met)
             for key,vs in ql.items():
                 if key[-1].startswith('dose:'): add(lin,key,meanlist(vs))
     if not completed: raise RuntimeError('No completed E11 questions')
-    rows=[]; matrices=[]; cons=[]; nonlinear=[]
+    rows=[]; cons=[]; nonlinear=[]
     def loc(name,i,j):
         return (-1,'logit') if 'logit' in name else (i-1 if name.startswith('state') else i,anchors[j])
     for (k,kind,alpha,name,sub),v in sorted(sums.items()):
@@ -484,13 +502,19 @@ def summarize(out,settings,spaces):
             rows.append(dict(source=k,kind=kind,alpha=alpha,field=name,subset=sub,layer=l,anchor=anchor,
                              n_questions=v[2],n_valid_alignment=int(v[1][i,j,1]),
                              **dict(zip(METRICS,map(float,x[i,j])))))
-    for (k,kind,alpha,name,sub,coord),v in sorted(mat_sums.items()):
-        x=avg(v)
-        for i,j,r,c in np.ndindex(x.shape):
-            l,anchor=loc(name,i,j)
-            matrices.append(dict(source=k,kind=kind,alpha=alpha,field=name,subset=sub,layer=l,anchor=anchor,
-                                 coordinate=coord,input=REL[r],output=(REL if coord=='semantic' else LETTERS)[c],
-                                 n_questions=v[2],mean=float(x[i,j,r,c])))
+    # Stream large matrix table rather than materializing millions of dicts.
+    matrix_path=out/'operator_matrix.csv'; tmp=matrix_path.with_suffix('.csv.tmp')
+    with tmp.open('w',newline='',encoding='utf-8') as f:
+        writer=csv.DictWriter(f,fieldnames=['source','kind','alpha','field','subset','layer','anchor','coordinate','input','output','n_questions','mean'])
+        writer.writeheader()
+        for (k,kind,alpha,name,sub,coord),v in sorted(mat_sums.items()):
+            x=avg(v)
+            for i,j,r,c in np.ndindex(x.shape):
+                l,anchor=loc(name,i,j)
+                writer.writerow(dict(source=k,kind=kind,alpha=alpha,field=name,subset=sub,layer=l,anchor=anchor,
+                                     coordinate=coord,input=REL[r],output=(REL if coord=='semantic' else LETTERS)[c],
+                                     n_questions=v[2],mean=float(x[i,j,r,c])))
+    tmp.replace(matrix_path)
     for (k,kind,alpha,name,sub),v in sorted(consist.items()):
         x=avg(v)
         for i,j in np.ndindex(x.shape[:2]):
@@ -506,8 +530,8 @@ def summarize(out,settings,spaces):
             l,anchor=loc(name,i,j)
             nonlinear.append(dict(source=k,kind=kind,alpha=alpha,field=name,subset=sub,layer=l,anchor=anchor,
                                   n_questions=v[2],**dict(zip(cols,map(float,x[i,j])))))
-    for name,data in [('operator_metrics.csv',rows),('operator_matrix.csv',matrices),('mapping_consistency.csv',cons),
-                      ('operator_nonlinearity.csv',nonlinear),('operator_audit.csv',audits)]:
+    for name,data in [('operator_metrics.csv',rows),('mapping_consistency.csv',cons),
+                      ('operator_nonlinearity.csv',nonlinear),('operator_audit.csv',audits),('operator_question_metrics.csv',perq)]:
         csvwrite(out/name,data)
     rep=dict(n=len(completed),expected=len(settings['sids']),n_prompts=len({(x['sid'],x['condition_id']) for x in audits}),
              anchors=anchors,source_ranks={str(k):spaces[k]['rank'] for k in settings['sources']},
@@ -544,6 +568,20 @@ def summarize(out,settings,spaces):
         v=mat_sums.get((k,kind,alpha,'logit',sub,'semantic'))
         if v is None: continue
         print(k,kind,alpha,sub,'n=',v[2]); print(np.array2string(avg(v)[0,0],precision=5,suppress_small=True))
+    print('\n=== G2 PAIRED OPERATOR METRICS: CORRECT MINUS WRONG ===')
+    print('source kind alpha field layer anchor n strength_gap alignment_gap diag_gap')
+    pq=defaultdict(dict)
+    for r in perq:
+        if r['group']=='G2' and r['subset'] in ('G2_correct','G2_wrong'):
+            key=tuple(r[x] for x in ('source','kind','alpha','field','layer','anchor','sid'))
+            pq[key][r['subset']]=r
+    gap=defaultdict(list)
+    for key,ss in pq.items():
+        if set(ss)=={'G2_correct','G2_wrong'}:
+            gap[key[:-1]].append([ss['G2_correct'][f]-ss['G2_wrong'][f] for f in ('strength','alignment','diag_minus_off')])
+    for key,vs in sorted(gap.items()):
+        if key[-1] not in (anchors[0],'logit'): continue
+        print(*key,len(vs),*(f'{x:+.5f}' for x in meanlist(vs)))
     print('\n=== MIXED-DIRECTION / DOSE VALIDATION ===')
     for r in nonlinear:
         if r['field'] not in ('state','logit') or r['anchor'] not in (anchors[0],'logit'): continue
